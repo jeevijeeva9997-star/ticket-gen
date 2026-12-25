@@ -2,6 +2,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { createWorker } from 'tesseract.js';
 import { ExtractionMethod, ExtractionProgress, UploadedPreview } from '../types/ticket';
+import { parseTicketText } from './parser';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -234,6 +235,7 @@ export async function extractTicketContent(
   const maxPagesToOcr = Math.min(totalPages, 3);
 
   const pageTexts: string[] = [];
+  const pageDroppedText: boolean[] = [];
   for (let p = 1; p <= maxPagesToRead; p++) {
     onProgress({
       stage: 'reading-pdf',
@@ -243,8 +245,10 @@ export async function extractTicketContent(
     const page = await pdf.getPage(p);
     const textContent = await page.getTextContent();
     const positioned: PositionedTextItem[] = [];
+    let nonEmptyItems = 0;
     for (const rawItem of textContent.items) {
       if ('str' in rawItem && 'transform' in rawItem) {
+        if (rawItem.str && rawItem.str.trim()) nonEmptyItems++;
         positioned.push({
           str: rawItem.str,
           x: rawItem.transform[4] ?? 0,
@@ -253,11 +257,25 @@ export async function extractTicketContent(
         });
       }
     }
-    const pageText = groupPdfItemsIntoLines(positioned);
-    if (pageText) pageTexts.push(pageText);
+    // Detect image-only or nearly empty itinerary pages (e.g. scanned/rasterized page 1 or 2)
+    let droppedText = false;
+    if (p <= 2 && nonEmptyItems < 15) {
+      try {
+        const ops = await page.getOperatorList();
+        let imageCount = 0;
+        for (const fn of ops.fnArray) {
+          if (fn === pdfjsLib.OPS.paintImageXObject || fn === pdfjsLib.OPS.paintInlineImageXObject) imageCount++;
+        }
+        if (imageCount >= 1) droppedText = true;
+      } catch {
+        // Ignore operator list inspection errors
+      }
+    }
+    pageDroppedText[p - 1] = droppedText;
+    pageTexts[p - 1] = groupPdfItemsIntoLines(positioned);
   }
 
-  const combinedPdfText = pageTexts.join('\n\n--- PAGE BREAK ---\n\n').trim();
+  const combinedPdfText = pageTexts.filter(Boolean).join('\n\n--- PAGE BREAK ---\n\n').trim();
 
   // Render preview pages for the uploaded ticket pane
   onProgress({
@@ -266,14 +284,47 @@ export async function extractTicketContent(
     percent: 42,
   });
 
-  const previewDataUrls: string[] = [];
-  const ocrImages: string[] = [];
   const meaningfulChars = combinedPdfText.replace(/[^A-Za-z0-9]/g, '').length;
-  const needsOcr = meaningfulChars < 90;
+  const isFullyScanned = meaningfulChars < 90;
+
+  // Smart hybrid OCR trigger: if PDF has selectable text BUT is missing critical fields
+  // (PNR, passenger, flight, baggage, or fare) OR has pages with dropped glyphs, OCR only those pages.
+  const pagesToOcr = new Set<number>();
+  if (isFullyScanned) {
+    for (let p = 1; p <= Math.min(maxPagesToOcr, totalPages); p++) {
+      pagesToOcr.add(p);
+    }
+  } else {
+    for (let p = 1; p <= Math.min(maxPagesToOcr, totalPages); p++) {
+      if (pageDroppedText[p - 1]) pagesToOcr.add(p);
+    }
+    const quick = parseTicketText(combinedPdfText, file.name, 'pdf-text');
+    const missingCore =
+      !quick.pnr.trim() ||
+      !quick.passengers[0]?.fullName.trim() ||
+      quick.segments.length === 0 ||
+      quick.segments.some(
+        (s) => !s.checkInBaggage.trim() || !s.originCode.trim() || !s.destinationCode.trim() || !s.departureTime.trim() || !s.arrivalTime.trim()
+      );
+    const missingFare =
+      !quick.fare.totalFare.trim() && /(summary|fare|₹|inr|aed|usd|sar|qar|omr|total)/i.test(combinedPdfText);
+
+    if (missingCore) {
+      pagesToOcr.add(1);
+      if (totalPages >= 2) pagesToOcr.add(2);
+    } else if (missingFare && pagesToOcr.size === 0) {
+      if (totalPages >= 2) pagesToOcr.add(2);
+      else pagesToOcr.add(1);
+    }
+  }
+
+  const previewDataUrls: string[] = [];
+  const ocrTargets: { pageNum: number; dataUrl: string }[] = [];
 
   for (let p = 1; p <= maxPagesToPreview; p++) {
     const page = await pdf.getPage(p);
-    const viewport = page.getViewport({ scale: needsOcr ? 2.1 : 1.35 });
+    const shouldOcrPage = pagesToOcr.has(p);
+    const viewport = page.getViewport({ scale: shouldOcrPage ? 2.1 : 1.35 });
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(viewport.width);
     canvas.height = Math.round(viewport.height);
@@ -283,8 +334,8 @@ export async function extractTicketContent(
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport, canvas } as Parameters<typeof page.render>[0]).promise;
       previewDataUrls.push(canvas.toDataURL('image/jpeg', 0.85));
-      if (needsOcr && p <= maxPagesToOcr) {
-        ocrImages.push(await preprocessImageForOcr(canvas));
+      if (shouldOcrPage && p <= maxPagesToOcr) {
+        ocrTargets.push({ pageNum: p, dataUrl: await preprocessImageForOcr(canvas) });
       }
     }
   }
@@ -292,18 +343,44 @@ export async function extractTicketContent(
   let finalText = combinedPdfText;
   let method: ExtractionMethod = 'pdf-text';
 
-  if (needsOcr && ocrImages.length > 0) {
+  if (ocrTargets.length > 0) {
     onProgress({
       stage: 'running-ocr',
-      message: 'Scanned PDF detected — running local OCR fallback…',
+      message: isFullyScanned
+        ? 'Scanned PDF detected — running local OCR fallback…'
+        : `Reading visual ticket text on page${ocrTargets.length > 1 ? 's' : ''} ${ocrTargets.map((t) => t.pageNum).join(', ')} via OCR…`,
       percent: 50,
     });
-    const ocrText = await runTesseractOcr(ocrImages, onProgress, 50, 40);
-    if (ocrText.trim().length > meaningfulChars) {
-      finalText = combinedPdfText
-        ? `${combinedPdfText}\n\n${ocrText}`
-        : ocrText;
-      method = combinedPdfText.trim().length > 20 ? 'hybrid' : 'ocr';
+    try {
+      const ocrCombined = await runTesseractOcr(
+        ocrTargets.map((t) => t.dataUrl),
+        onProgress,
+        50,
+        40
+      );
+      const ocrParts = ocrCombined.split('\n\n--- PAGE BREAK ---\n\n');
+      let anyMerged = false;
+      const mergedPages = [...pageTexts];
+      ocrTargets.forEach((target, idx) => {
+        const part = (ocrParts[idx] || '').trim();
+        if (!part) return;
+        const pIdx = target.pageNum - 1;
+        const existing = (mergedPages[pIdx] || '').trim();
+        if (isFullyScanned && !existing) {
+          mergedPages[pIdx] = part;
+          anyMerged = true;
+        } else if (part.length > 15) {
+          // Keep OCR text inside the exact page slot so it stays BEFORE Terms & Conditions pages
+          mergedPages[pIdx] = existing ? `${existing}\n${part}` : part;
+          anyMerged = true;
+        }
+      });
+      if (anyMerged) {
+        finalText = mergedPages.filter(Boolean).join('\n\n--- PAGE BREAK ---\n\n').trim();
+        method = isFullyScanned && meaningfulChars <= 20 ? 'ocr' : 'hybrid';
+      }
+    } catch {
+      // Keep selectable PDF text if OCR fails (e.g. offline)
     }
   }
 
