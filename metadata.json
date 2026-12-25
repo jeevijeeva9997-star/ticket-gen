@@ -1,0 +1,6 @@
+{
+  "name": "MMS Air Travels Smart Ticket Generator",
+  "description": "Upload flight tickets from any airline or travel portal and convert them into branded MMS AIR TRAVELS itineraries with automatic PDF text extraction, OCR, editable verification, and print-ready A4 PDF download.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
